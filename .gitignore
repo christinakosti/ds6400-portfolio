@@ -1,7 +1,17 @@
+# R and RStudio files
 .Rproj.user
 .Rhistory
 .RData
 .Ruserdata
 
+# Quarto temporary files
 /.quarto/
 **/*.quarto_ipynb
+
+# Redundant rendered outputs
+/_book/
+/index.tex
+**/figure-pdf/
+
+# Intermediate simulation checkpoint
+/data/simulation2_checkpoint.rds
