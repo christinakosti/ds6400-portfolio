@@ -1,5 +1,9 @@
 # Preface {.unnumbered}
 
-This book serves as a portfolio of my work in **DS 6400: Advanced Machine Learning I**, bringing together course notes, paper summaries, mathematical explanations and computational explorations in R.
+This book serves as a portfolio of my work in **DS 6400: Advanced Machine Learning I** at the University of Virginia, bringing together course notes, literature reviews, mathematical explanations, reproducible R implementations and simulation studies.
 
-My goal is not only to understand how different machine learning methods work, but also to build clear and reproducible examples that connect theory with practical problems. Throughout the course, I aim to relate these methods whenever possible to my interests in exercise physiology, wearable technology, digital health and human-performance analytics.
+My goal is not only to understand the theoretical foundations of machine learning methods, but also to develop the computational skills necessary to implement, evaluate and critically assess them.
+
+Throughout this book, I connect statistical learning methods with my broader research interests in exercise physiology, wearable technology, digital health and human-performance analytics.
+
+The portfolio reflects my growing interest in the intersection of human physiology and data science, and my commitment to reproducible, transparent and meaningful research.

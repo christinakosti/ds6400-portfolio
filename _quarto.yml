@@ -5,7 +5,7 @@ project:
 book:
   title: "ds6400-portfolio"
   author: "Christina Kosti"
-  date: "8/27/2026"
+  date: "11/27/2026"
   chapters:
     - index.qmd
     - 01-cross-validation-selection-bias.qmd
@@ -17,6 +17,8 @@ book:
     - 07-regularization-elastic-net.qmd
     - HW9.qmd
     - 09-group-lasso-and-fusion.qmd
+    - 10-final-project-sim1.qmd
+    - 11-final-project-sim2.qmd
 
 format:
   html:

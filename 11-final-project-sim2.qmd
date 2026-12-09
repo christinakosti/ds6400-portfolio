@@ -1,0 +1,2178 @@
+---
+title: "Regularization for Categorical Predictors: Nonlinear Relationships"
+subtitle: "DS 6400 — Final Project | Simulation 2"
+format:
+  html:
+    code-fold: true
+    code-summary: "Show code"
+    number-sections: true
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+Categorical predictors may not only influence the expected value of an outcome but also modify its relationship with a continuous predictor. When these relationships are nonlinear, an important question is which categorical predictors modify the relationship and whether some categories share the same underlying function.
+
+For example, in exercise physiology, the relationship between training load and performance improvement may differ across groups with different training experience. While some groups may show improvements that gradually plateau as training load increases, others may reach an optimal training load beyond which performance improvements decline.
+
+Building upon [Simulation 1](10-final-project-sim1.qmd), this Monte Carlo simulation study compares regularization methods in their ability to identify relevant categorical predictors, recover the underlying category structure, and predict outcomes in the presence of nonlinear relationships.
+
+## Research Questions
+
+1. **Variable selection:** How well do the methods identify categorical predictors that modify the nonlinear relationship while excluding irrelevant predictors?
+
+2. **Category structure recovery:** How well do the methods identify categories that share the same underlying function without incorrectly fusing categories with different functions?
+
+3. **Predictive performance:** How do the methods compare in terms of prediction accuracy on independent test data?
+
+## Data-Generating Process
+
+Simulation 2 follows the [DS 6400 Final Project Assignment](https://tgstewart.cloud/ml1/final-exam-2026.html). Each simulated dataset consists of $n=400$ observations, three categorical predictors: $X_1$ (3 levels), $X_2$ (10 levels), and $X_3$ (20 levels), and one continuous predictor, $X_4$.
+
+The outcome is generated according to:
+
+$$
+Y = f_1(X_4)I_{(X_1 \in \{1,2\})}
++ f_2(X_4)I_{(X_1=3)}
++ \varepsilon, \qquad \varepsilon \sim N(0,1)
+$$
+
+where $f_1$ and $f_2$ are two distinct nonlinear functions, $I(\cdot)$ is an indicator function, and $\varepsilon$ represents independent, normally distributed random error with mean zero and variance one.
+
+Categories 1 and 2 of $X_1$ share the same nonlinear relationship with the outcome, while category 3 follows a different function. Predictors $X_2$ and $X_3$ have no true effect, allowing us to evaluate whether the methods incorrectly select irrelevant predictors.
+
+::: {.callout-note}
+## Methodological Choice
+
+As in Simulation 1, we sample the categorical predictors independently, assigning equal probabilities to their respective categories. The continuous predictor is generated independently from $X_4 \sim \text{Uniform}(0,1)$ to provide even coverage across its domain in expectation.
+:::
+
+::: {.callout-note}
+## Methodological Choice
+
+We define the two nonlinear functions as:
+
+$$
+f_1(x) = 4x - 2x^2
+$$
+
+$$
+f_2(x) = 4x - 4x^2
+$$
+
+The first function increases and gradually plateaus, while the second increases until $x=0.5$ and then declines. Both functions are nonlinear but relatively simple, allowing us to focus on the ability of the regularization methods to recover the underlying category structure.
+:::
+
+### Generating the Simulated Data
+
+We define a function, `generate_data()`, to generate one simulated dataset according to the specified model.
+
+The four predictors are sampled independently, and the expected outcome ($\mu_i$) is determined by the value of $X_4$ and the category of $X_1$.
+
+Here, $\mu_i = E(Y_i \mid X_{1i}, X_{4i})$ represents the true conditional mean. We then generate normally distributed random error and calculate the observed outcome as $Y_i = \mu_i + \varepsilon_i$. The same function will be reused across the Monte Carlo repetitions.
+
+```{r}
+# Define a function that generates one simulated dataset
+generate_data <- function(n = 400) {
+
+  # Generate X1 with 3 equally likely categories
+  X1 <- sample(1:3, size = n, replace = TRUE)
+
+  # Generate X2 with 10 equally likely categories
+  X2 <- sample(1:10, size = n, replace = TRUE)
+
+  # Generate X3 with 20 equally likely categories
+  X3 <- sample(1:20, size = n, replace = TRUE)
+
+  # Generate the continuous predictor from a uniform distribution
+  X4 <- runif(n, min = 0, max = 1)
+
+  # Define the two true nonlinear functions
+  f1 <- 4 * X4 - 2 * X4^2
+  f2 <- 4 * X4 - 4 * X4^2
+
+  # Assign the true conditional mean based on the category of X1
+  mu <- ifelse(X1 %in% c(1, 2), f1, f2)
+
+  # Generate independent random error
+  epsilon <- rnorm(n, mean = 0, sd = 1)
+
+  # Calculate the observed outcome
+  Y <- mu + epsilon
+
+  # Create a data frame with categorical predictors stored as factors
+  sim_data <- data.frame(
+    Y = Y,
+    X1 = factor(X1, levels = 1:3),
+    X2 = factor(X2, levels = 1:10),
+    X3 = factor(X3, levels = 1:20),
+    X4 = X4,
+    mu = mu
+  )
+
+  # Return the generated dataset
+  return(sim_data)
+}
+
+# Set a random seed to make the simulation reproducible
+set.seed(123)
+
+# Generate one example dataset
+sim_data <- generate_data()
+```
+
+## Model Estimation
+
+We extend the three regularization principles investigated in Simulation 1 to accommodate category-specific nonlinear relationships.
+
+| Method | Penalty targets | Main purpose |
+|---|---|---|
+| Ordinary LASSO | Individual spline coefficients | Coefficient selection |
+| Group LASSO | All deviation coefficients within a predictor | Whole-predictor selection |
+| Functional Fusion | Differences between category-specific functions | Recovery of shared nonlinear relationships |
+
+All three methods use the same spline representation, parameterization, and loss function, but differ in their regularization penalties.
+
+Functional fusion extends categorical fusion by encouraging entire category-specific functions, rather than individual scalar effects, to become identical.
+
+::: {.callout-note title="Methodological Choice"}
+Unlike [Simulation 1](10-final-project-sim1.qmd#adaptive-categorical-fusion), we use non-adaptive fusion to simplify the estimation procedure and avoid dependence on potentially unstable preliminary coefficient estimates. This allows us to focus on the recovery of shared functional relationships without introducing additional complexity through adaptive weighting.
+:::
+
+### Parameterization
+
+As in Simulation 1, we express category-specific effects as deviations from a common baseline. Here, both the baseline and the deviations are represented by functions of the continuous predictor $X_4$.
+
+We consider the following regression model:
+
+$$
+Y_i = g(X_{4i}) + \sum_{j=1}^{3} h_{j,X_{ji}}(X_{4i}) + \varepsilon_i
+$$
+
+where:
+
+- $g(X_{4i})$ is the shared function, representing the average expected outcome across categories at a given value of $X_4$.
+- $h_{jk}(X_{4i})$ is the deviation function for category $k$ of predictor $j$.
+- $\varepsilon_i$ is the random error.
+
+The expected outcome for each observation is obtained by adding the deviations associated with its categories to the shared function. This allows all three categorical predictors to modify the relationship between $X_4$ and $Y$. If a predictor is irrelevant, all its deviation functions are zero.
+
+For each categorical predictor $j$, we impose the sum-to-zero constraint:
+
+$$
+\sum_{k=1}^{K_j} h_{jk}(x) = 0, \qquad \text{for all } x \in [0,1]
+$$
+
+where $K_j$ is the number of categories of predictor $j$.
+
+This constraint defines the deviations relative to the unweighted average function, treating all categories equally without selecting an arbitrary reference category. The rationale for this choice is discussed in the [Parameterization section of Simulation 1](10-final-project-sim1.qmd#parameterization).
+
+#### True Shared Function and Category Deviations
+
+Given the true functions specified in the data-generating process, the shared function is the unweighted average across the three categories of $X_1$:
+
+$$
+g(x) = \frac{2f_1(x)+f_2(x)}{3}
+= 4x-\frac{8}{3}x^2
+$$
+
+The true category-specific deviations are obtained by subtracting the shared function from each category's true function.
+
+| Category of $X_1$ | True deviation function |
+|---|---|
+| 1 | $h_{11}(x)=\frac{2}{3}x^2$ |
+| 2 | $h_{12}(x)=\frac{2}{3}x^2$ |
+| 3 | $h_{13}(x)=-\frac{4}{3}x^2$ |
+
+These functions satisfy the sum-to-zero constraint:
+
+$$
+\frac{2}{3}x^2+\frac{2}{3}x^2-\frac{4}{3}x^2=0
+$$
+
+All true deviation functions for $X_2$ and $X_3$ are zero. These known relationships provide the reference against which we will evaluate category structure recovery and variable selection.
+
+For intuition, the following figure shows how the true category-specific functions are decomposed into a shared function and deviations from it.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4
+#| fig-cap: "True category-specific functions, shared function, and deviations for X1."
+
+library(ggplot2)
+
+# Create a sequence of values across the domain of X4
+x <- seq(0, 1, length.out = 200)
+
+# Calculate the true functions
+f1 <- 4 * x - 2 * x^2
+f2 <- 4 * x - 4 * x^2
+
+# Calculate the shared function
+g <- (2 * f1 + f2) / 3
+
+# Calculate the category-specific deviations
+h11 <- f1 - g
+h13 <- f2 - g
+
+# Prepare the data for visualization
+plot_data <- rbind(
+  data.frame(x, value = f1, Curve = "Categories 1 and 2", Panel = "True functions"),
+  data.frame(x, value = f2, Curve = "Category 3", Panel = "True functions"),
+  data.frame(x, value = g, Curve = "Shared function", Panel = "True functions"),
+  data.frame(x, value = h11, Curve = "Categories 1 and 2", Panel = "Deviation functions"),
+  data.frame(x, value = h13, Curve = "Category 3", Panel = "Deviation functions")
+)
+
+# Specify the order of the panels
+plot_data$Panel <- factor(plot_data$Panel,
+                          levels = c("True functions", "Deviation functions"))
+
+# Visualize the true functions and deviations
+ggplot(plot_data, aes(x = x, y = value, color = Curve, linetype = Curve)) +
+  geom_hline(yintercept = 0, color = "grey80") +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ Panel) +
+  scale_color_manual(values = c(
+    "Categories 1 and 2" = "steelblue",
+    "Category 3" = "darkorange",
+    "Shared function" = "black"
+  )) +
+  scale_linetype_manual(values = c(
+    "Categories 1 and 2" = "solid",
+    "Category 3" = "solid",
+    "Shared function" = "dashed"
+  )) +
+  labs(x = expression(X[4]), y = "Function value",
+       color = NULL, linetype = NULL) +
+  theme_classic() +
+  theme(legend.position = "bottom")
+```
+
+#### Restricted Cubic Splines
+
+To estimate the shared function and the category-specific deviations without assuming their true functional forms, we use restricted cubic splines (RCS).
+
+Restricted cubic splines allow nonlinear relationships to be modeled using polynomial pieces that join smoothly at specified points, called knots. The function is restricted to be linear beyond the two outermost knots.
+
+With four knots, each function can be represented as:
+
+$$
+g(x)=\beta_0+\beta_1x+\beta_2s_2(x)+\beta_3s_3(x)
+$$
+
+where $s_2(x)$ and $s_3(x)$ are spline basis functions that allow the relationship to be nonlinear.
+
+We use the same spline basis for the shared function and all category-specific deviation functions, allowing each function to be represented by four regression coefficients.
+
+::: {.callout-note title="Methodological Choice"}
+We use restricted cubic splines with four fixed knots at 0.05, 0.35, 0.65, and 0.95. These correspond to the 5th, 35th, 65th, and 95th percentiles of the specified distribution of $X_4$.
+
+This provides flexibility to capture nonlinear relationships while limiting model complexity. Fixing the knot locations also ensures that the same spline basis is used across simulated datasets, cross-validation folds and test datasets.
+:::
+
+The spline basis provides a flexible approximation of the true nonlinear relationships without requiring knowledge of their underlying functional forms. However, the estimated functions may not reproduce the true functions exactly, particularly near the boundaries where restricted cubic splines are constrained to be linear.
+
+Because categories 1 and 2 of $X_1$ share the same true function and use the same spline basis, approximation within this function space does not inherently introduce a difference between them.
+
+This approach builds on the group-specific nonlinear modeling explored in [HW9: Interactions and Information Sharing](HW9.qmd#regularizing-group-specific-relationships).
+
+### Preparing the Model Matrix
+
+#### Constructing the Spline Basis
+
+We first construct the restricted cubic spline basis for $X_4$ using the four previously specified knots. Including a constant term, the basis consists of four columns: a constant, a linear term, and two nonlinear spline terms.
+
+```{r}
+# Define the fixed knot locations
+knots <- c(0.05, 0.35, 0.65, 0.95)
+
+# Define a function to construct the spline basis
+rcs_basis <- function(x) {
+
+  # Generate the linear and nonlinear spline terms
+  B <- Hmisc::rcspline.eval(x, knots = knots, inclx = TRUE)
+
+  # Add a constant column
+  cbind(1, B)
+}
+
+# Construct the spline basis for the example dataset
+B_raw <- rcs_basis(sim_data$X4)
+```
+
+#### Orthonormalization of the Spline Basis
+
+The original spline basis functions may have different scales and may be correlated. Since regularization penalizes regression coefficients, the representation of the basis can influence how the functions are penalized.
+
+For example, a basis function with a smaller magnitude requires a larger coefficient to produce the same contribution to the predicted outcome. Consequently, coefficient-based regularization may penalize some components more heavily simply because of their scale. Orthonormalization addresses this issue by placing all basis functions on a common scale.
+
+The concept of orthogonality and its mathematical properties are discussed in more detail in the [Orthogonal Polynomials section](05-polynomial-regression.qmd#orthogonal-polynomials) of a previous chapter.
+
+::: {.callout-note title="Methodological Choice"}
+We orthonormalize the spline basis to ensure that its functions have unit root mean square and are mutually orthogonal. This reduces the influence of differences in basis function scales on regularization.
+
+Importantly, the Euclidean distance between two coefficient vectors then represents the root mean squared difference between their corresponding curves over the grid.
+
+We construct the transformation once using 1,000 equally spaced points across the domain of $X_4$ and reuse it across all simulated datasets.
+:::
+
+```{r}
+# Create a fixed grid of 1,000 interval midpoints
+x_grid <- (1:1000 - 0.5) / 1000
+
+# Evaluate the original spline basis on the grid
+B_grid <- rcs_basis(x_grid)
+
+# Calculate the average cross-products between basis columns
+G <- crossprod(B_grid) / nrow(B_grid)
+
+# Obtain the transformation using Cholesky decomposition
+R_basis <- chol(G)
+
+# Invert the Cholesky factor
+basis_transform <- solve(R_basis)
+
+# Define a function that applies the transformation
+orthonormal_basis <- function(x) {
+  rcs_basis(x) %*% basis_transform
+}
+
+# Construct the transformed basis for the example dataset
+B_ortho <- orthonormal_basis(sim_data$X4)
+```
+
+The `crossprod()` function, divided by the number of grid points, allows us to examine the magnitude of each basis function (diagonal elements) and the overlap between different basis functions (off-diagonal elements).
+
+Using Cholesky decomposition (`chol()`) and matrix inversion (`solve()`), we calculate a transformation that normalizes the basis functions and makes them mutually orthogonal over the grid, while preserving the same spline function space.
+
+This transformation is equivalent to applying Gram–Schmidt orthonormalization to the basis functions in the order $(1,x,s_2(x),s_3(x))$. Consequently, the first transformed basis function represents the constant term, the second represents a centered and normalized linear trend, and the remaining two capture nonlinear curvature orthogonal to the constant and linear terms.
+
+After orthonormalization, each function can be expressed as:
+
+$$
+g(x)=\boldsymbol{\phi}(x)^T\boldsymbol{\beta}
+$$
+
+where $\boldsymbol{\phi}(x)$ contains the four orthonormal basis functions, with $\phi_1(x)=1$ representing the constant term.
+
+#### Why Orthonormalization Matters for Regularization
+
+Consider two functions represented using the same orthonormal basis, with coefficient vectors:
+
+$$
+\boldsymbol{\beta}_A=(2,1,0,0)
+$$
+
+$$
+\boldsymbol{\beta}_B=(1,3,0,0)
+$$
+
+The Euclidean distance between their coefficient vectors is:
+
+$$
+\|\boldsymbol{\beta}_A-\boldsymbol{\beta}_B\|_2
+=\sqrt{(2-1)^2+(1-3)^2}
+=\sqrt{5}
+$$
+
+Because the basis is orthonormal over the grid, this distance also represents the root mean squared difference between the two functions over that grid. This is particularly useful when regularization aims to fuse entire category-specific functions rather than individual coefficients.
+
+#### Verifying Orthonormality
+
+We compare the average cross-product matrices before and after orthonormalization.
+
+```{r}
+#| results: asis
+
+# Evaluate the transformed basis on the grid
+B_grid_ortho <- orthonormal_basis(x_grid)
+
+# Calculate the transformed cross-product matrix
+G_ortho <- crossprod(B_grid_ortho) / nrow(B_grid_ortho)
+
+# Define a function to display a matrix in LaTeX
+display_matrix <- function(M) {
+  rows <- apply(round(M, 4), 1, paste, collapse = " & ")
+  paste0("$$\n\\begin{bmatrix}\n",
+         paste(rows, collapse = " \\\\ \n"),
+         "\n\\end{bmatrix}\n$$\n\n")
+}
+
+# Display both matrices
+cat("**Before orthonormalization:**\n\n",
+    display_matrix(G),
+    "**After orthonormalization:**\n\n",
+    display_matrix(G_ortho))
+```
+
+The diagonal elements of the transformed matrix equal one, indicating that all basis functions have unit root mean square. The off-diagonal elements equal zero, indicating that the basis functions are mutually orthogonal, up to numerical precision.
+
+#### Constructing Category-Specific Spline Terms
+
+Following the [encoding approach used in Simulation 1](10-final-project-sim1.qmd#preparing-the-model-matrix), we construct full one-hot indicator matrices to ensure symmetric treatment of all categories during regularization.
+
+One-hot coding represents each category with a separate binary indicator column, taking the value 1 when an observation belongs to that category and 0 otherwise. Unlike Simulation 1, where each category is associated with a scalar coefficient, each category now has four spline coefficients describing its deviation function.
+
+The sum-to-zero constraints will be imposed directly during model estimation.
+
+```{r}
+# Construct full one-hot indicator matrices
+C1 <- model.matrix(~ X1 - 1, data = sim_data)
+
+C2 <- model.matrix(~ X2 - 1, data = sim_data)
+
+C3 <- model.matrix(~ X3 - 1, data = sim_data)
+```
+
+Each indicator column is multiplied by all four spline basis columns to construct the interactions between the categorical predictors and $X_4$. Consequently, a categorical predictor with $K_j$ levels contributes $4K_j$ columns to the model matrix.
+
+```{r}
+# Define a function to construct category-specific spline terms
+spline_interactions <- function(C, B) {
+
+  # Multiply each indicator column by all spline basis columns
+  blocks <- lapply(seq_len(ncol(C)), function(k) {
+    B * C[, k]
+  })
+
+  # Combine the resulting columns
+  do.call(cbind, blocks)
+}
+
+# Construct category-specific spline terms for each predictor
+Z1 <- spline_interactions(C1, B_ortho)
+Z2 <- spline_interactions(C2, B_ortho)
+Z3 <- spline_interactions(C3, B_ortho)
+```
+
+For illustration, consider a hypothetical observation with spline basis values:
+
+$$
+\boldsymbol{\phi}(x)=(1,0.4,-0.2,0.7)
+$$
+
+For $X_1$, the one-hot indicator matrix across the three categories is:
+
+$$
+C=
+\begin{bmatrix}
+1 & 0 & 0\\
+0 & 1 & 0\\
+0 & 0 & 1
+\end{bmatrix}
+$$
+
+Multiplying each indicator by the four spline basis values produces the following interaction terms at the same value of $X_4$:
+
+$$
+\begin{bmatrix}
+1 & 0.4 & -0.2 & 0.7 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0\\
+0 & 0 & 0 & 0 & 1 & 0.4 & -0.2 & 0.7 & 0 & 0 & 0 & 0\\
+0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 1 & 0.4 & -0.2 & 0.7
+\end{bmatrix}
+$$
+
+Each row illustrates a different category of $X_1$, and each block of four columns corresponds to a category-specific deviation function. All three categories are explicitly represented and can therefore be penalized symmetrically.
+
+The `lapply()` function multiplies each indicator column by the four spline basis columns, producing one block of four columns per category. The `do.call(cbind, blocks)` function combines these blocks into a single matrix for each categorical predictor.
+
+#### Final Model Matrix
+
+The complete model matrix is constructed by combining the shared spline basis with the category-specific spline terms for all three categorical predictors.
+
+The shared function requires four coefficients, while each categorical predictor contributes four coefficients per category.
+
+| Component | Functions | Model matrix columns |
+|---|---:|---:|
+| Shared function | 1 | 4 |
+| $X_1$ | 3 | 12 |
+| $X_2$ | 10 | 40 |
+| $X_3$ | 20 | 80 |
+| **Total** | **34** | **136** |
+
+Therefore, the total number of columns is:
+
+$$
+4(1+3+10+20)=136
+$$
+
+```{r}
+# Combine the shared and category-specific spline terms
+X <- cbind(B_ortho, Z1, Z2, Z3)
+
+# Verify the expected dimensions
+stopifnot(nrow(X) == 400, ncol(X) == 136)
+```
+
+The resulting model matrix contains 400 rows and 136 columns. However, the four sum-to-zero coefficient constraints imposed for each categorical predictor reduce the number of independent parameters to:
+
+$$
+136-3(4)=124
+$$
+
+Therefore, the model retains the same number of independent parameters as the contrast-coded representation while allowing all categories to be explicitly represented and penalized symmetrically.
+
+#### Reusable Design Matrix Function
+
+We define a reusable function, `make_design_matrix()`, to ensure that the same model matrix construction is applied consistently across simulated datasets, cross-validation folds and independent test datasets.
+
+The function uses the previously defined spline basis, orthonormalization transformation and category-specific interaction terms.
+
+```{r}
+# Define a reusable function to construct the model matrix
+make_design_matrix <- function(data) {
+
+  # Construct the orthonormal spline basis
+  B <- orthonormal_basis(data$X4)
+
+  # Construct full one-hot indicator matrices
+  C1 <- model.matrix(~ X1 - 1, data = data)
+  C2 <- model.matrix(~ X2 - 1, data = data)
+  C3 <- model.matrix(~ X3 - 1, data = data)
+
+  # Construct category-specific spline terms
+  Z1 <- spline_interactions(C1, B)
+  Z2 <- spline_interactions(C2, B)
+  Z3 <- spline_interactions(C3, B)
+
+  # Combine the shared basis and category-specific terms
+  cbind(B, Z1, Z2, Z3)
+}
+
+# Verify that the function reproduces the original model matrix
+stopifnot(isTRUE(all.equal(make_design_matrix(sim_data), X)))
+```
+
+This function allows us to construct model matrices for datasets of different sample sizes while retaining the same basis functions, category representation and column ordering.
+
+### Tuning Parameter Selection
+
+As in [Simulation 1](10-final-project-sim1.qmd#tuning-parameter-selection), we select the regularization parameter ($\lambda$) separately for each method using five-fold cross-validation, choosing the value that minimizes the average validation mean squared error (MSE).
+
+With five folds, each model is trained on 320 observations and evaluated on the remaining 80 observations in each fold.
+
+We use the same folds across all methods within each simulated dataset to ensure a consistent comparison. Tuning is performed without knowledge of the true model.
+
+::: {.callout-note title="Choice of Lambda Grid"}
+We consider 20 logarithmically spaced candidate values of $\lambda$ between $10^{-4}$ and $1$.
+:::
+
+```{r}
+# Randomly assign observations to five equally sized folds
+fold_id <- sample(rep(1:5, length.out = nrow(X)))
+```
+
+### Common Optimization Framework
+
+We use `CVXR` (Fu et al., 2020) to formulate the constrained optimization problem and `CLARABEL`, an interior-point solver, to estimate the coefficients of the shared and category-specific deviation functions.
+
+All methods solve the following constrained optimization problem:
+
+$$
+\begin{aligned}
+\min_{\boldsymbol{\beta},\boldsymbol{\alpha}} \quad
+& \frac{1}{2n}\sum_{i=1}^{n}(y_i-\hat{y}_i)^2
++\lambda P(\boldsymbol{\alpha}) \\[8pt]
+\text{subject to} \quad
+& \sum_{k=1}^{K_j}\boldsymbol{\alpha}_{jk}
+=\boldsymbol{0}, \qquad j=1,2,3, \\[4pt]
+& \boldsymbol{\alpha}_{jk}=\boldsymbol{0}
+\qquad \text{if } n_{jk}=0.
+\end{aligned}
+$$
+
+Here, $\boldsymbol{\beta}$ contains the four coefficients of the shared function, and $\boldsymbol{\alpha}_{jk}$ contains the four coefficients of the deviation function for category $k$ of predictor $j$. The number of training observations belonging to category $k$ of predictor $j$ is denoted by $n_{jk}$.
+
+The predicted outcome for observation $i$ is:
+
+$$
+\hat{y}_i =
+\underbrace{
+\boldsymbol{\phi}(X_{4i})^T\boldsymbol{\beta}
+}_{\text{Shared function}}
++
+\underbrace{
+\sum_{j=1}^{3}
+\boldsymbol{\phi}(X_{4i})^T
+\boldsymbol{\alpha}_{j,X_{ji}}
+}_{\text{Category-specific deviations}}
+$$
+
+The shared function is not penalized. Regularization is applied only to the category-specific deviation coefficients.
+
+The sum-to-zero constraint is imposed separately for each of the four spline coefficients within each predictor, ensuring that the deviation functions sum to zero across categories for every value of $X_4$.
+
+When a category is absent from the training data, all four of its deviation coefficients are constrained to zero.
+
+We define `fit_regularized_path()` to estimate the model across a sequence of candidate $\lambda$ values, using the penalty function corresponding to each regularization method.
+
+```{r}
+library(CVXR)
+
+# Fit a regularized model across candidate lambda values
+fit_regularized_path <- function(data, lambda_grid, make_penalty) {
+
+  # Create the design matrix and extract the outcome
+  X_mat <- make_design_matrix(data)
+  y <- data$Y
+
+  # Separate the shared basis and category-specific terms
+  B <- X_mat[, 1:4]
+  Z <- X_mat[, -c(1:4)]
+
+  # Define the unknown coefficients
+  beta <- Variable(4)
+  alpha <- Variable(ncol(Z))
+
+  # Initialize the list of constraints
+  constraints <- list()
+
+  # Impose sum-to-zero constraints for each basis coefficient
+  for (q in 1:4) {
+
+    constraints <- c(constraints, list(
+      sum_entries(alpha[seq(q, 12, by = 4)]) == 0,
+      sum_entries(alpha[seq(12 + q, 52, by = 4)]) == 0,
+      sum_entries(alpha[seq(52 + q, 132, by = 4)]) == 0
+    ))
+  }
+
+  # Count observations in each category
+  category_counts <- c(
+    table(data$X1),
+    table(data$X2),
+    table(data$X3)
+  )
+
+  # Identify coefficients belonging to unobserved categories
+  missing_coef <- which(rep(category_counts == 0, each = 4))
+
+  # Assign zero deviations to unobserved categories
+  if (length(missing_coef) > 0) {
+    constraints <- c(
+      constraints,
+      list(alpha[missing_coef] == 0)
+    )
+  }
+
+  # Define the regularization parameter
+  lambda <- Parameter(nonneg = TRUE)
+
+  # Calculate predicted outcomes
+  predictions <- B %*% beta + Z %*% alpha
+
+  # Define the squared-error loss
+  loss <- sum_squares(y - predictions) / (2 * length(y))
+
+  # Construct the penalty for the chosen method
+  penalty <- make_penalty(alpha, data)
+
+  # Define the constrained optimization problem
+  problem <- Problem(
+    Minimize(loss + lambda * penalty),
+    constraints
+  )
+
+  # Create a matrix to store estimated coefficients
+  coefficients <- matrix(
+    NA_real_,
+    nrow = ncol(X_mat),
+    ncol = length(lambda_grid)
+  )
+
+  # Fit the model for each candidate lambda
+  for (i in seq_along(lambda_grid)) {
+
+    # Update the regularization parameter
+    value(lambda) <- lambda_grid[i]
+
+    # Solve the optimization problem
+    psolve(problem, solver = "CLARABEL")
+
+    # Stop if optimization is unsuccessful
+    if (status(problem) != "optimal") {
+      stop(
+        "Method: ", deparse(substitute(make_penalty)),
+        " | Lambda: ", lambda_grid[i],
+        " | Status: ", status(problem)
+      )
+    }
+
+    # Store the shared and deviation coefficients
+    coefficients[, i] <- c(
+      as.numeric(value(beta)),
+      as.numeric(value(alpha))
+    )
+  }
+
+  return(coefficients)
+}
+```
+
+We use `fit_regularized_cv()` to select the regularization parameter that minimizes the average validation MSE. Once the optimal $\lambda$ is selected, the model is fitted using the entire training dataset.
+
+```{r}
+# Select lambda using cross-validation
+fit_regularized_cv <- function(data, fold_id, lambda_grid, make_penalty) {
+
+  # Create a matrix to store validation errors
+  cv_errors <- matrix(
+    NA_real_,
+    nrow = length(unique(fold_id)),
+    ncol = length(lambda_grid)
+  )
+
+  # Iterate through the cross-validation folds
+  for (k in seq_along(unique(fold_id))) {
+
+    # Separate training and validation observations
+    train <- data[fold_id != k, ]
+    validation <- data[fold_id == k, ]
+
+    # Fit models across all candidate lambda values
+    coefficients <- fit_regularized_path(
+      train, lambda_grid, make_penalty
+    )
+
+    # Create the validation design matrix
+    X_val <- make_design_matrix(validation)
+
+    # Generate predictions for each lambda
+    predictions <- X_val %*% coefficients
+
+    # Calculate validation MSE for each lambda
+    cv_errors[k, ] <- colMeans(
+      (validation$Y - predictions)^2
+    )
+  }
+
+  # Calculate average cross-validation MSE
+  mean_cv_mse <- colMeans(cv_errors)
+
+  # Select the lambda minimizing cross-validation MSE
+  best_lambda <- lambda_grid[which.min(mean_cv_mse)]
+
+  # Fit the final model using all training observations
+  final_coef <- fit_regularized_path(
+    data, best_lambda, make_penalty
+  )[, 1]
+
+  # Return the selected lambda, coefficients and CV errors
+  list(
+    lambda = best_lambda,
+    coefficients = final_coef,
+    cv_mse = mean_cv_mse
+  )
+}
+```
+
+### Ordinary LASSO
+
+Ordinary LASSO (Tibshirani, 1996) applies an L1 penalty to the individual coefficients of the category-specific deviation functions:
+
+$$
+P_{\text{LASSO}}(\boldsymbol{\alpha}) =
+\sum_{j=1}^{3}
+\sum_{k=1}^{K_j}
+\sum_{q=1}^{4}
+w_{jk}|\alpha_{jkq}|
+$$
+
+where $\alpha_{jkq}$ represents the coefficient of basis function $q$ for category $k$ of predictor $j$.
+
+We use frequency-based standardization weights:
+
+$$
+w_{jk}=\sqrt{\frac{n_{jk}}{n}}
+$$
+
+Because the spline basis is orthonormal, the same frequency-based weight is applied to all four coefficients within each category.
+
+```{r}
+# Define the LASSO penalty
+lasso_penalty <- function(alpha, data) {
+
+  # Calculate the observed category proportions
+  proportions <- c(
+    prop.table(table(data$X1)),
+    prop.table(table(data$X2)),
+    prop.table(table(data$X3))
+  )
+
+  # Calculate frequency-based weights
+  w <- sqrt(as.numeric(proportions))
+
+  # Repeat each category weight for its four spline coefficients
+  w <- rep(w, each = 4)
+
+  # Calculate the weighted L1 penalty
+  matrix(w, nrow = 1) %*% abs(alpha)
+}
+
+# Define the candidate lambda values
+lasso_grid <- 10^seq(0, -4, length.out = 20)
+
+# Fit LASSO using cross-validation
+lasso_fit <- fit_regularized_cv(
+  data = sim_data,
+  fold_id = fold_id,
+  lambda_grid = lasso_grid,
+  make_penalty = lasso_penalty
+)
+
+# Store the selected lambda
+lasso_lambda <- lasso_fit$lambda
+```
+
+### Group LASSO
+
+Group LASSO (Yuan & Lin, 2006) penalizes all deviation coefficients within each categorical predictor collectively:
+
+$$
+P_{\text{Group LASSO}}(\boldsymbol{\alpha}) =
+\sum_{j=1}^{3}
+\underbrace{\sqrt{4(K_j-1)}}_{\text{Group size weight}}
+\underbrace{
+\sqrt{
+\sum_{k=1}^{K_j}
+\frac{n_{jk}}{n}
+\sum_{q=1}^{4}\alpha_{jkq}^{2}
+}
+}_{\text{Weighted L2 norm}}
+$$
+
+The group size weight accounts for the number of independent coefficients within each predictor. Each category contributes four spline coefficients, with four sum-to-zero constraints imposed per predictor.
+
+Group LASSO encourages entire predictors to be selected or excluded by jointly penalizing their deviation functions.
+
+```{r}
+# Define the Group LASSO penalty
+group_penalty <- function(alpha, data) {
+
+  # Calculate category weights and repeat for each basis coefficient
+  w1 <- rep(sqrt(as.numeric(prop.table(table(data$X1)))), each = 4)
+  w2 <- rep(sqrt(as.numeric(prop.table(table(data$X2)))), each = 4)
+  w3 <- rep(sqrt(as.numeric(prop.table(table(data$X3)))), each = 4)
+
+  # Calculate the weighted L2 norm for each predictor
+  penalty_X1 <- sqrt(8) * p_norm(diag(w1) %*% alpha[1:12], 2)
+  penalty_X2 <- sqrt(36) * p_norm(diag(w2) %*% alpha[13:52], 2)
+  penalty_X3 <- sqrt(76) * p_norm(diag(w3) %*% alpha[53:132], 2)
+
+  # Combine the three group penalties
+  penalty_X1 + penalty_X2 + penalty_X3
+}
+
+# Define the candidate lambda values
+group_grid <- 10^seq(0, -4, length.out = 20)
+
+# Fit Group LASSO using cross-validation
+group_fit <- fit_regularized_cv(
+  data = sim_data,
+  fold_id = fold_id,
+  lambda_grid = group_grid,
+  make_penalty = group_penalty
+)
+
+# Store the selected lambda
+group_lambda <- group_fit$lambda
+```
+
+### Functional Fusion
+
+Extending the categorical fusion approach discussed by Tutz and Gertheiss (2016), we penalize the Euclidean distance between the coefficient vectors of category-specific deviation functions:
+
+$$
+P_{\text{Fusion}}(\boldsymbol{\alpha}) =
+\sum_{j=1}^{3}
+\sum_{r<s}
+w_{j,rs}
+\|\boldsymbol{\alpha}_{jr}-\boldsymbol{\alpha}_{js}\|_2
+$$
+
+We use frequency-based standardization weights adapted from Gertheiss and Tutz (2010):
+
+$$
+w_{j,rs}=
+\frac{2}{K_j}
+\sqrt{\frac{n_{jr}+n_{js}}{n}}
+$$
+
+where $r$ and $s$ represent two distinct categories of predictor $j$.
+
+All categorical predictors are treated as unordered, so the penalty includes all unique category pairs within each predictor.
+
+The standardization weights account for differences in category frequencies and the number of categories within each predictor. Since these weights do not depend on preliminary coefficient estimates, the fusion penalty is non-adaptive.
+
+Functional fusion directly encourages categories within a predictor to share identical estimated deviation functions, allowing the recovery of the underlying category structure.
+
+Because the spline basis is orthonormal, the L2 distance between coefficient vectors represents the RMS distance between their corresponding deviation functions over the fixed grid.
+
+```{r}
+# Define the functional fusion penalty
+fusion_penalty <- function(alpha, data) {
+
+  # Identify the categorical predictors
+  predictors <- c("X1", "X2", "X3")
+
+  # Define the coefficient offsets for each predictor
+  offsets <- c(0, 12, 52)
+
+  # Initialize the penalty
+  penalty <- 0
+
+  # Iterate through the three categorical predictors
+  for (j in 1:3) {
+
+    # Count observations in each category
+    counts <- as.numeric(table(data[[predictors[j]]]))
+    K <- length(counts)
+
+    # Identify all possible category pairs
+    pairs <- combn(1:K, 2)
+
+    # Calculate frequency-based weights
+    w <- (2 / K) * sqrt(
+      (counts[pairs[1, ]] + counts[pairs[2, ]]) / nrow(data)
+    )
+
+    # Iterate through the category pairs
+    for (p in seq_len(ncol(pairs))) {
+
+      # Identify the two categories
+      r <- pairs[1, p]
+      s <- pairs[2, p]
+
+      # Identify their four spline coefficients
+      idx_r <- offsets[j] + 4 * (r - 1) + (1:4)
+      idx_s <- offsets[j] + 4 * (s - 1) + (1:4)
+
+      # Add the weighted L2 distance to the penalty
+      penalty <- penalty +
+        w[p] * p_norm(alpha[idx_r] - alpha[idx_s], 2)
+    }
+  }
+
+  return(penalty)
+}
+
+# Define the candidate lambda values
+fusion_grid <- 10^seq(0, -4, length.out = 20)
+
+# Fit Functional Fusion using cross-validation
+fusion_fit <- fit_regularized_cv(
+  data = sim_data,
+  fold_id = fold_id,
+  lambda_grid = fusion_grid,
+  make_penalty = fusion_penalty
+)
+
+# Store the selected lambda
+fusion_lambda <- fusion_fit$lambda
+```
+
+### Numerical Validation
+
+Before evaluating model performance, we verify that all three estimators satisfy the imposed sum-to-zero constraints.
+
+```{r}
+# Calculate the maximum constraint violation for each predictor
+check_constraints <- function(fit) {
+
+  # Organize deviation coefficients by category
+  alpha <- matrix(fit$coefficients[-(1:4)], nrow = 4)
+
+  # Calculate maximum absolute violations
+  c(
+    X1 = max(abs(rowSums(alpha[, 1:3]))),
+    X2 = max(abs(rowSums(alpha[, 4:13]))),
+    X3 = max(abs(rowSums(alpha[, 14:33])))
+  )
+}
+
+# Verify constraint satisfaction for all three methods
+constraint_checks <- rbind(
+  LASSO = check_constraints(lasso_fit),
+  Group_LASSO = check_constraints(group_fit),
+  Fusion = check_constraints(fusion_fit)
+)
+
+stopifnot(all(constraint_checks < 1e-8))
+```
+
+For the illustrative dataset, all three estimators satisfy the sum-to-zero constraints within numerical precision.
+
+## Performance Evaluation
+
+Model performance is evaluated based on three criteria: predictive accuracy, variable selection and category structure recovery.
+
+### Predictive Performance
+
+Predictive accuracy is assessed using mean squared error (MSE) on an independently generated test dataset:
+
+$$
+MSE = \frac{1}{n_{\text{test}}}
+\sum_{i=1}^{n_{\text{test}}}(Y_i-\hat{Y}_i)^2
+$$
+
+We generate 1,000 independent test observations and use the same test dataset to evaluate all three methods.
+
+```{r}
+# Generate an independent test dataset
+test_data <- generate_data(n = 1000)
+
+# Construct the common test design matrix
+X_test <- make_design_matrix(test_data)
+
+# Store the observed test outcomes
+y_test <- test_data$Y
+
+# Generate predictions for each method
+pred_lasso <- as.numeric(X_test %*% lasso_fit$coefficients)
+
+pred_group <- as.numeric(X_test %*% group_fit$coefficients)
+
+pred_fusion <- as.numeric(X_test %*% fusion_fit$coefficients)
+
+# Calculate test MSE for each method
+test_mse <- c(
+  LASSO = mean((y_test - pred_lasso)^2),
+  Group_LASSO = mean((y_test - pred_group)^2),
+  Fusion = mean((y_test - pred_fusion)^2)
+)
+```
+
+Lower test MSE indicates better predictive performance.
+
+### Variable Selection
+
+A categorical predictor is considered selected if at least one of its estimated deviation coefficients is nonzero. If all deviation coefficients are zero, the predictor does not modify the shared function.
+
+We use a numerical tolerance of $10^{-6}$ to distinguish zero from nonzero coefficients.
+
+Successful variable selection requires selecting $X_1$ while excluding $X_2$ and $X_3$. The shared function of $X_4$ is always included.
+
+```{r}
+# Define a numerical tolerance
+tol <- 1e-6
+
+# Identify the predictor associated with each deviation coefficient
+group_id <- rep(1:3, times = c(12, 40, 80))
+
+# Extract deviation coefficients, excluding the shared function
+coef_lasso <- lasso_fit$coefficients[-(1:4)]
+coef_group <- group_fit$coefficients[-(1:4)]
+coef_fusion <- fusion_fit$coefficients[-(1:4)]
+
+# Define a common function to identify selected predictors
+select_variables <- function(coefficients) {
+
+  # Check whether any deviation coefficient is nonzero
+  tapply(abs(coefficients) > tol, group_id, any)
+}
+
+# Combine variable selection results across methods
+selected_variables <- rbind(
+  LASSO = select_variables(coef_lasso),
+  Group_LASSO = select_variables(coef_group),
+  Fusion = select_variables(coef_fusion)
+)
+
+# Assign predictor names
+colnames(selected_variables) <- c("X1", "X2", "X3")
+
+# Check whether each method selected only X1
+correct_selection <- apply(
+  selected_variables, 1,
+  function(z) all(z == c(TRUE, FALSE, FALSE))
+)
+```
+
+### Category Structure Recovery
+
+Two categories are considered fused when the L2 distance between their estimated deviation coefficient vectors is smaller than the numerical tolerance:
+
+$$
+\|\hat{\boldsymbol{\alpha}}_{jr}-
+\hat{\boldsymbol{\alpha}}_{js}\|_2 < 10^{-6}
+$$
+
+Due to the orthonormality of the spline basis, this criterion corresponds to an approximately zero RMS distance between the estimated deviation functions over the fixed grid.
+
+For $X_1$, the true category structure consists of one fused pair (categories 1 and 2) and two distinct pairs (categories 1 and 3, and categories 2 and 3).
+
+```{r}
+# Define a function to evaluate category fusion for X1
+evaluate_fusion <- function(coefficients) {
+
+  # Organize the X1 coefficients into one column per category
+  alpha_X1 <- matrix(coefficients[1:12], nrow = 4)
+
+  # Calculate the L2 distance between each pair of functions
+  d12 <- sqrt(sum((alpha_X1[, 1] - alpha_X1[, 2])^2))
+  d13 <- sqrt(sum((alpha_X1[, 1] - alpha_X1[, 3])^2))
+  d23 <- sqrt(sum((alpha_X1[, 2] - alpha_X1[, 3])^2))
+
+  # Evaluate correct and false fusion
+  c(
+    Correct_Fusion = d12 < tol,
+    False_Fusion = mean(c(d13 < tol, d23 < tol))
+  )
+}
+
+# Evaluate category structure recovery for all three methods
+fusion_results <- rbind(
+  LASSO = evaluate_fusion(coef_lasso),
+  Group_LASSO = evaluate_fusion(coef_group),
+  Fusion = evaluate_fusion(coef_fusion)
+)
+```
+
+Higher correct fusion rates and lower false fusion rates indicate better recovery of the underlying category structure.
+
+### Summary of Methodological Choices
+
+| Component | Choice | Rationale |
+|---|---|---|
+| Sample sizes | 400 training, 1,000 test | Assignment setting and independent predictive evaluation |
+| Predictor sampling | Independent categorical predictors with equal probabilities; $X_4 \sim U(0,1)$ | Consistent sampling design |
+| Parameterization | Shared function and unweighted deviations with sum-to-zero constraints | Treat all categories symmetrically |
+| Category ordering | Unordered | Recover structure without assuming a known ordering |
+| Nonlinear representation | Restricted cubic splines with four fixed knots | Capture nonlinear relationships while limiting complexity |
+| Orthonormalization | Fixed grid of 1,000 points | Standardize basis functions and enable meaningful functional distances |
+| Shared function | Unpenalized | Focus variable selection on categorical predictors |
+| Optimization | CVXR with CLARABEL | Ensure consistent estimation across methods |
+| Penalty weights | Frequency-based standardization and predictor size adjustments | Account for category frequencies and predictor sizes |
+| Functional fusion | Non-adaptive | Simplify estimation and avoid dependence on preliminary estimates |
+| Tuning | Shared five-fold CV with 20 candidate lambdas | Ensure consistent tuning while limiting computational cost |
+| Evaluation | Test MSE, exact variable selection and pairwise functional fusion rates | Assess prediction and structural recovery |
+| Repetitions | 600 | Estimate performance across independent datasets |
+| Simulation uncertainty | Monte Carlo standard errors | Quantify the precision of simulation results |
+
+## Illustrative Results: One Simulated Dataset
+
+We first examine the performance of the three methods on a single simulated dataset to illustrate their behavior before conducting the Monte Carlo simulation.
+
+### Performance Summary
+
+```{r}
+# Combine performance metrics across methods
+illustrative_results <- data.frame(
+  Method = c("LASSO", "Group LASSO", "Functional Fusion"),
+  Test_MSE = as.numeric(test_mse),
+  X1 = selected_variables[, "X1"],
+  X2 = selected_variables[, "X2"],
+  X3 = selected_variables[, "X3"],
+  Exact_Selection = as.numeric(correct_selection),
+  Correct_Fusion = fusion_results[, "Correct_Fusion"],
+  False_Fusion = fusion_results[, "False_Fusion"]
+)
+
+# Display the performance summary
+knitr::kable(
+  illustrative_results,
+  digits = 4,
+  row.names = FALSE,
+  caption = "Performance comparison on one simulated dataset."
+)
+```
+
+Group LASSO and Functional Fusion correctly selected $X_1$ while excluding both irrelevant predictors. Ordinary LASSO retained all three categorical predictors, consistent with its individual coefficient penalization.
+
+Functional Fusion achieved the lowest test MSE, although differences in predictive performance were small.
+
+None of the methods achieved exact fusion of categories 1 and 2 of $X_1$. This suggests that successful variable selection does not necessarily imply successful category structure recovery. No incorrect fusion occurred.
+
+### Recovery of Nonlinear Functions
+
+We compare the estimated category-specific functions of $X_1$ with their true functions over the domain of $X_4$. The estimated functions combine the shared function and the corresponding category-specific deviation.
+
+```{r}
+# Create a grid for evaluating the functions
+x_plot <- seq(0, 1, length.out = 200)
+
+# Evaluate the orthonormal spline basis
+B_plot <- orthonormal_basis(x_plot)
+
+# Calculate the true category-specific functions
+true_curves <- cbind(
+  4*x_plot - 2*x_plot^2,
+  4*x_plot - 2*x_plot^2,
+  4*x_plot - 4*x_plot^2
+)
+
+# Calculate the estimated category-specific functions
+estimate_curves <- function(fit) {
+
+  # Extract the shared function coefficients
+  beta <- fit$coefficients[1:4]
+
+  # Extract the deviation coefficients for X1
+  alpha_X1 <- matrix(fit$coefficients[5:16], nrow = 4)
+
+  # Combine the shared function with each deviation
+  B_plot %*% sweep(alpha_X1, 1, beta, FUN = "+")
+}
+
+# Evaluate the estimated functions for each method
+curves_lasso <- estimate_curves(lasso_fit)
+curves_group <- estimate_curves(group_fit)
+curves_fusion <- estimate_curves(fusion_fit)
+```
+
+```{r}
+# Combine true and estimated functions into a data frame
+plot_curves <- function(estimated, method) {
+  data.frame(
+    X4 = rep(x_plot, 6),
+    Y = c(as.vector(true_curves), as.vector(estimated)),
+    Category = factor(rep(1:3, each = length(x_plot), times = 2)),
+    Function = rep(c("True", "Estimated"), each = 3*length(x_plot)),
+    Method = method
+  )
+}
+
+# Combine results across methods
+curve_data <- rbind(
+  plot_curves(curves_lasso, "LASSO"),
+  plot_curves(curves_group, "Group LASSO"),
+  plot_curves(curves_fusion, "Functional Fusion")
+)
+
+# Set the order of the panels
+curve_data$Method <- factor(
+  curve_data$Method,
+  levels = c("LASSO", "Group LASSO", "Functional Fusion")
+)
+
+# Plot true and estimated functions
+ggplot(curve_data, aes(x = X4, y = Y,
+                      color = Category, linetype = Function)) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~Method) +
+  scale_linetype_manual(values = c("True" = "dashed",
+                                   "Estimated" = "solid")) +
+  labs(x = "X4", y = "Response",
+       color = "Category of X1") +
+  theme_classic() +
+  theme(legend.position = "bottom")
+```
+
+All three methods capture the general nonlinear relationships between $X_4$ and the response. Functional Fusion produces closely overlapping estimated functions for categories 1 and 2, consistent with their true underlying structure, despite not achieving exact fusion. All methods underestimate the separation between category-specific functions near the upper boundary of $X_4$, potentially reflecting regularization-induced shrinkage and spline approximation.
+
+## Monte Carlo Simulation
+
+As in Simulation 1, we conduct 600 independent repetitions, each with a training dataset ($n = 400$) and an independent test dataset ($n = 1000$).
+
+All three methods are fitted to the same training data using shared five-fold cross-validation and evaluated on the same independent test dataset. Predictive performance, variable selection and functional category recovery are recorded alongside the selected regularization parameters.
+
+Average performance and Monte Carlo standard errors (MCSEs) are calculated using the same approach as in [Simulation 1 (Section 10.7)](10-final-project-sim1.qmd#monte-carlo-simulation).
+
+### Single Simulation Repetition
+
+We define `run_simulation()` to perform one complete Monte Carlo repetition.
+
+Selected regularization parameters, grid boundary indicators, constraint violations and unrounded deviation coefficients are also stored for implementation checks and numerical sensitivity analysis.
+
+```{r}
+run_simulation <- function() {
+
+  # Generate independent training and test datasets
+  train_data <- generate_data(n = 400)
+  test_data <- generate_data(n = 1000)
+
+  # Create shared five-fold CV assignments
+  fold_id <- sample(rep(1:5, length.out = nrow(train_data)))
+
+  # Store the candidate lambda grids
+  grids <- list(
+    LASSO = lasso_grid,
+    Group_LASSO = group_grid,
+    Fusion = fusion_grid
+  )
+
+  # Fit the three estimators
+  fits <- list(
+    LASSO = fit_regularized_cv(
+      train_data, fold_id, lasso_grid, lasso_penalty
+    ),
+    Group_LASSO = fit_regularized_cv(
+      train_data, fold_id, group_grid, group_penalty
+    ),
+    Fusion = fit_regularized_cv(
+      train_data, fold_id, fusion_grid, fusion_penalty
+    )
+  )
+
+  # Construct the test design matrix
+  X_test <- make_design_matrix(test_data)
+
+  # Store results for each method
+  results <- lapply(names(fits), function(method) {
+
+    # Extract the fitted model
+    fit <- fits[[method]]
+
+    # Calculate test predictions
+    predictions <- as.numeric(X_test %*% fit$coefficients)
+
+    # Extract category-specific deviation coefficients
+    coefficients <- fit$coefficients[-(1:4)]
+
+    # Evaluate variable selection
+    selected <- select_variables(coefficients)
+
+    # Evaluate category structure recovery
+    fusion <- evaluate_fusion(coefficients)
+
+    # Return performance metrics and numerical diagnostics
+    data.frame(
+      Method = method,
+      Lambda = fit$lambda,
+      Test_MSE = mean((test_data$Y - predictions)^2),
+      X1 = selected[1],
+      X2 = selected[2],
+      X3 = selected[3],
+      Exact_Selection = all(selected == c(TRUE, FALSE, FALSE)),
+      Correct_Fusion = fusion["Correct_Fusion"],
+      False_Fusion = fusion["False_Fusion"],
+      GridBoundary = fit$lambda %in% range(grids[[method]]),
+      Max_Constraint_Error = max(check_constraints(fit)),
+      Deviation_Coefficients = I(list(coefficients)),
+      row.names = NULL
+    )
+  })
+
+  # Combine the results across methods
+  do.call(rbind, results)
+}
+```
+
+### Implementation Checks
+
+Before conducting the full Monte Carlo simulation, we verify:
+
+- Successful fitting of all three regularization methods.
+- Complete results with no missing values.
+- Finite test MSE values and coefficient estimates.
+- Satisfaction of the sum-to-zero constraints.
+
+To prevent individual numerical failures from interrupting the Monte Carlo simulation, we define `run_simulation_safe()` to record unsuccessful repetitions and their corresponding error messages.
+
+```{r}
+run_simulation_safe <- function(rep_id) {
+
+  tryCatch({
+
+    # Run one complete simulation repetition
+    results <- run_simulation()
+
+    # Check completeness and finite test MSE
+    stopifnot(
+      nrow(results) == 3,
+      !anyNA(results),
+      all(is.finite(results$Test_MSE))
+    )
+
+    # Check the estimated deviation coefficients
+    stopifnot(all(vapply(
+      results$Deviation_Coefficients,
+      function(x) length(x) == 132 && all(is.finite(x)),
+      logical(1)
+    )))
+
+    # Check satisfaction of the sum-to-zero constraints
+    stopifnot(all(results$Max_Constraint_Error < 1e-8))
+
+    # Record the repetition number
+    results$Rep <- rep_id
+
+    # Return successful results
+    list(Results = results, Error = NULL, Rep = rep_id)
+
+  }, error = function(e) {
+
+    # Record unsuccessful repetitions
+    list(Results = NULL, Error = conditionMessage(e), Rep = rep_id)
+
+  })
+}
+```
+
+### Monte Carlo Execution
+
+Because each repetition is independent, we use the `future` and `future.apply` packages to distribute computations across eight parallel workers.
+
+Repetitions are executed in batches, with intermediate results saved to protect against computational interruptions. The final simulation results are saved to an RDS file so that subsequent analyses and document rendering do not require repeating the simulation.
+
+```{r}
+#| eval: false
+
+library(future)
+library(future.apply)
+
+# Define the number of repetitions and batch size
+n_sim <- 600
+batch_size <- 24
+
+# Create the output directory if needed
+dir.create("data", showWarnings = FALSE)
+
+# Initialize storage for simulation results
+sim_list <- vector("list", n_sim)
+
+# Distribute simulations across eight parallel workers
+future::plan(future::multisession, workers = 8)
+
+# Set a seed for reproducibility
+set.seed(2027)
+
+# Run independent simulations in batches
+system.time({
+
+  for (start in seq(1, n_sim, by = batch_size)) {
+
+    # Identify repetitions in the current batch
+    ids <- start:min(start + batch_size - 1, n_sim)
+
+    # Execute the current batch in parallel
+    sim_list[ids] <- future_lapply(
+      ids,
+      run_simulation_safe,
+      future.seed = TRUE,
+      future.packages = "CVXR"
+    )
+
+    # Save intermediate results
+    saveRDS(sim_list, "data/simulation2_checkpoint.rds")
+
+    # Report simulation progress
+    cat("Completed:", max(ids), "/", n_sim, "\n")
+  }
+
+})
+
+# Close parallel workers
+future::plan(future::sequential)
+
+# Identify unsuccessful repetitions
+failed <- vapply(
+  sim_list,
+  function(x) !is.null(x$Error),
+  logical(1)
+)
+
+# Report the number of unsuccessful repetitions
+sum(failed)
+
+# Verify that all repetitions succeeded
+stopifnot(!any(failed))
+
+# Combine the results across repetitions
+sim_results <- do.call(
+  rbind, lapply(sim_list, function(x) x$Results)
+)
+
+# Verify completeness
+stopifnot(
+  nrow(sim_results) == n_sim * 3,
+  all(table(sim_results$Rep) == 3),
+  !anyNA(sim_results),
+  all(is.finite(sim_results$Test_MSE))
+)
+
+# Save the complete simulation results
+saveRDS(sim_results, "data/simulation2_results_600.rds")
+```
+
+```{r}
+# Load the saved Monte Carlo simulation results
+sim_results <- readRDS("data/simulation2_results_600.rds")
+
+# Verify completeness and numerical constraint satisfaction
+stopifnot(
+  nrow(sim_results) == 600 * 3,
+  all(table(sim_results$Rep) == 3),
+  !anyNA(sim_results),
+  all(is.finite(sim_results$Test_MSE)),
+  all(sim_results$Max_Constraint_Error < 1e-8),
+  all(!sim_results$GridBoundary)
+)
+```
+
+None of the three methods selected a regularization parameter at the boundaries of the candidate grid across the 600 repetitions, supporting the adequacy of the chosen lambda range.
+
+### Predictor Selection Frequency
+
+We first evaluate how frequently each method selects the three categorical predictors across Monte Carlo repetitions.
+
+Selection frequency is calculated as the proportion of repetitions in which a predictor has at least one nonzero estimated deviation coefficient. Because only $X_1$ contributes to the true outcome among the categorical predictors, ideal performance corresponds to selecting $X_1$ in 100% of repetitions and excluding $X_2$ and $X_3$.
+
+```{r}
+#| label: fig-predictor-selection-sim2
+#| fig-cap: "Predictor selection frequencies across 600 Monte Carlo repetitions. Error bars represent ±1 MCSE; dashed lines indicate ideal selection frequencies."
+#| fig-width: 9
+#| fig-height: 6
+
+# Load the visualization package
+library(ggplot2)
+
+# Calculate selection frequency for each predictor and method
+selection_summary <- aggregate(
+  cbind(X1, X2, X3) ~ Method,
+  data = sim_results,
+  FUN = function(x) 100 * mean(x)
+)
+
+# Convert the summary into long format for plotting
+selection_plot <- data.frame(
+  Method = rep(selection_summary$Method, times = 3),
+  Predictor = rep(c("X1", "X2", "X3"),
+                  each = nrow(selection_summary)),
+  Frequency = c(
+    selection_summary$X1,
+    selection_summary$X2,
+    selection_summary$X3
+  )
+)
+
+# Set readable labels and a consistent method order
+selection_plot$Method <- factor(
+  selection_plot$Method,
+  levels = c("LASSO", "Group_LASSO", "Fusion"),
+  labels = c("LASSO", "Group LASSO", "Functional Fusion")
+)
+
+# Define a consistent color palette for all three methods
+method_colors <- c(
+  "LASSO" = "#BC6958",
+  "Group LASSO" = "#438A79",
+  "Functional Fusion" = "#426DAB"
+)
+
+# Count the number of Monte Carlo repetitions
+n_rep <- length(unique(sim_results$Rep))
+
+# Calculate Monte Carlo standard errors in percentage points
+selection_plot$MCSE <- sqrt(
+  selection_plot$Frequency *
+    (100 - selection_plot$Frequency) / (n_rep - 1)
+)
+
+# Calculate intervals of mean +/- one MCSE
+selection_plot$Lower <- pmax(
+  0, selection_plot$Frequency - selection_plot$MCSE
+)
+
+selection_plot$Upper <- pmin(
+  100, selection_plot$Frequency + selection_plot$MCSE
+)
+
+# Define the ideal selection frequency for each predictor
+ideal_selection <- data.frame(
+  Predictor = c("X1", "X2", "X3"),
+  Ideal = c(100, 0, 0)
+)
+
+# Create a faceted point-and-interval plot
+ggplot(selection_plot,
+       aes(x = Frequency, y = Method, color = Method)) +
+
+  # Indicate the ideal selection frequency
+  geom_vline(
+    data = ideal_selection,
+    aes(xintercept = Ideal),
+    linetype = "dashed",
+    color = "grey45",
+    linewidth = 0.7
+  ) +
+
+  # Display Monte Carlo standard error intervals
+  geom_segment(
+    aes(x = Lower, xend = Upper,
+        y = Method, yend = Method),
+    linewidth = 1.2
+  ) +
+
+  # Display the estimated selection frequencies
+  geom_point(size = 3.5) +
+
+  # Display numerical values without overlapping the intervals
+  geom_text(
+    aes(
+      x = ifelse(Frequency > 85, Lower - 3, Upper + 3),
+      label = sprintf("%.1f%%", Frequency),
+      hjust = ifelse(Frequency > 85, 1, 0)
+    ),
+    size = 3.5,
+    show.legend = FALSE
+  ) +
+
+  # Create a separate panel for each predictor
+  facet_wrap(
+    ~ Predictor,
+    ncol = 1,
+    labeller = as_labeller(c(
+      X1 = "X1: Relevant predictor (3 categories)",
+      X2 = "X2: Irrelevant predictor (10 categories)",
+      X3 = "X3: Irrelevant predictor (20 categories)"
+    ))
+  ) +
+
+  # Apply consistent method colors
+  scale_color_manual(values = method_colors) +
+
+  # Maintain the same percentage scale across panels
+  scale_x_continuous(
+    limits = c(0, 100),
+    breaks = seq(0, 100, 25),
+    labels = function(x) paste0(x, "%"),
+    expand = expansion(mult = 0.04)
+  ) +
+
+  # Set the method order
+  scale_y_discrete(
+    limits = c("Functional Fusion", "Group LASSO", "LASSO")
+  ) +
+
+  # Define axis labels
+  labs(
+    x = "Predictor selection frequency",
+    y = NULL
+  ) +
+
+  # Apply a clean publication-style theme
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none",
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", hjust = 0),
+    panel.spacing = grid::unit(1, "lines")
+  )
+```
+
+All three methods selected the truly relevant predictor, $X_1$, in all 600 repetitions. However, their ability to exclude irrelevant predictors differed substantially.
+
+Group LASSO achieved the lowest false selection frequencies, consistent with its predictor-level penalization. Ordinary LASSO frequently retained irrelevant predictors, particularly $X_3$, while Functional Fusion demonstrated intermediate performance.
+
+The higher false selection frequency of $X_3$ relative to $X_2$ for Ordinary LASSO and Functional Fusion may reflect the greater number of coefficients associated with predictors containing more categories.
+
+### Category Structure Recovery
+
+We compare the ability of each method to recover the true category structure of $X_1$ across Monte Carlo repetitions.
+
+Correct and false fusion rates are evaluated jointly to assess the trade-off between recovering categories with identical functions and incorrectly combining categories with distinct functions. Mean rates are displayed with $\pm$ one MCSE. Ideal performance corresponds to 100% correct fusion and 0% false fusion.
+
+```{r}
+#| label: fig-category-recovery-sim2
+#| fig-cap: "Trade-off between correct and false functional fusion. Error bars represent ±1 MCSE. The star indicates ideal category recovery."
+#| fig-width: 8
+#| fig-height: 5.5
+
+# Organize both fusion metrics into long format
+recovery_plot <- data.frame(
+  Method = rep(sim_results$Method, times = 2),
+  Metric = rep(c("Correct fusion", "False fusion"),
+               each = nrow(sim_results)),
+  Rate = 100 * c(sim_results$Correct_Fusion,
+                 sim_results$False_Fusion)
+)
+
+# Set readable labels and ordering
+recovery_plot$Method <- factor(
+  recovery_plot$Method,
+  levels = c("Fusion", "Group_LASSO", "LASSO"),
+  labels = c("Functional Fusion", "Group LASSO", "LASSO")
+)
+
+# Calculate mean rates and Monte Carlo standard errors
+recovery_summary <- do.call(
+  rbind,
+  lapply(
+    split(recovery_plot,
+          list(recovery_plot$Method, recovery_plot$Metric),
+          drop = TRUE),
+    function(df) {
+      data.frame(
+        Method = df$Method[1],
+        Metric = df$Metric[1],
+        Mean = mean(df$Rate),
+        MCSE = sd(df$Rate) / sqrt(nrow(df))
+      )
+    }
+  )
+)
+
+# Calculate intervals of mean +/- 1 MCSE
+recovery_summary$Lower <- pmax(
+  0, recovery_summary$Mean - recovery_summary$MCSE
+)
+
+recovery_summary$Upper <- pmin(
+  100, recovery_summary$Mean + recovery_summary$MCSE
+)
+
+# Separate correct and false fusion results
+correct <- subset(recovery_summary, Metric == "Correct fusion")
+false <- subset(recovery_summary, Metric == "False fusion")
+
+# Combine both recovery metrics by method
+tradeoff <- merge(
+  correct, false,
+  by = "Method",
+  suffixes = c("_correct", "_false")
+)
+
+# Define the horizontal axis range
+x_max <- 1
+
+# Plot the trade-off between correct and false fusion
+ggplot(tradeoff,
+       aes(x = Mean_false, y = Mean_correct, color = Method)) +
+
+  # Indicate the ideal correct fusion rate
+  geom_hline(
+    yintercept = 100,
+    linetype = "dashed",
+    color = "grey60"
+  ) +
+
+  # Display MCSE intervals for false fusion
+  geom_segment(
+    aes(x = Lower_false, xend = Upper_false,
+        yend = Mean_correct),
+    linewidth = 1
+  ) +
+
+  # Display MCSE intervals for correct fusion
+  geom_segment(
+    aes(y = Lower_correct, yend = Upper_correct,
+        xend = Mean_false),
+    linewidth = 1
+  ) +
+
+  # Display the mean recovery rates
+  geom_point(
+    data = subset(tradeoff, Method != "LASSO"),
+    size = 3.5
+  ) +
+
+  # Display the overlapping LASSO point
+  geom_point(
+    data = subset(tradeoff, Method == "LASSO"),
+    size = 1.8
+  ) +
+
+  # Label Functional Fusion
+  geom_text(
+    data = subset(tradeoff, Method == "Functional Fusion"),
+    aes(label = Method),
+    nudge_x = 0.04,
+    nudge_y = 2.5,
+    hjust = 0,
+    size = 3.5
+  ) +
+
+  # Label the overlapping methods
+  annotate(
+    "text", x = 0.04, y = 2.5,
+    label = "LASSO & Group LASSO",
+    hjust = 0, size = 3.5
+  ) +
+
+  # Mark the theoretical ideal recovery
+  annotate(
+    "point", x = 0, y = 100,
+    shape = 8, size = 3.5
+  ) +
+
+  # Label the ideal recovery point
+  annotate(
+    "text", x = 0.04, y = 100,
+    label = "Ideal recovery",
+    hjust = 0, size = 3.5
+  ) +
+
+  # Apply consistent method colors
+  scale_color_manual(values = method_colors) +
+
+  # Display the false fusion range
+  scale_x_continuous(
+    breaks = seq(0, x_max, 0.25),
+    labels = function(x) paste0(x, "%")
+  ) +
+
+  # Display the correct fusion range
+  scale_y_continuous(
+    breaks = seq(0, 100, 25),
+    labels = function(x) paste0(x, "%")
+  ) +
+
+  # Set axis ranges with space for labels
+  coord_cartesian(
+    xlim = c(0, x_max),
+    ylim = c(0, 105)
+  ) +
+
+  # Define axis labels
+  labs(
+    x = "False fusion rate (lower is better)",
+    y = "Correct fusion rate (higher is better)"
+  ) +
+
+  # Apply a consistent publication-style theme
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none"
+  )
+```
+
+Functional Fusion correctly recovered the identical functions of categories 1 and 2 of $X_1$ in 32.8% of repetitions, while neither Ordinary LASSO nor Group LASSO achieved correct fusion.
+
+This finding is consistent with the properties of Functional Fusion, which explicitly encourages equality between category-specific functions. However, the correct fusion rate indicates that recovering the true category structure remains challenging under the simulated conditions.
+
+None of the three methods incorrectly fused categories with distinct functions.
+
+### Predictive Performance
+
+We compare the distribution of test MSE across Monte Carlo repetitions to assess the predictive accuracy and variability of the three methods.
+
+As in Simulation 1, the theoretical minimum expected MSE is 1, corresponding to the variance of the random error in the data-generating process.
+
+```{r}
+#| label: fig-test-mse-sim2
+#| fig-cap: "Distribution of test MSE across 600 Monte Carlo repetitions. Boxplots show the median and interquartile range, diamonds indicate means, and the dashed line represents the theoretical minimum expected MSE."
+#| fig-width: 8
+#| fig-height: 5
+
+# Prepare the prediction results for plotting
+mse_plot <- sim_results
+
+# Set readable method labels
+mse_plot$Method <- factor(
+  mse_plot$Method,
+  levels = c("LASSO", "Group_LASSO", "Fusion"),
+  labels = c("LASSO", "Group LASSO", "Functional Fusion")
+)
+
+# Plot the distribution of test MSE across repetitions
+ggplot(mse_plot,
+       aes(x = Method, y = Test_MSE, fill = Method)) +
+
+  # Indicate the theoretical minimum expected prediction error
+  geom_hline(
+    yintercept = 1,
+    linetype = "dashed",
+    color = "grey45",
+    linewidth = 0.7
+  ) +
+
+  # Display the distribution of prediction errors
+  geom_violin(
+    trim = TRUE,
+    alpha = 0.45,
+    linewidth = 0.5,
+    width = 0.85
+  ) +
+
+  # Display the median and interquartile range
+  geom_boxplot(
+    width = 0.15,
+    fill = "white",
+    outlier.shape = NA,
+    linewidth = 0.6
+  ) +
+
+  # Display the mean test MSE as a diamond
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 3,
+    fill = "black"
+  ) +
+
+  # Apply consistent method colors
+  scale_fill_manual(values = method_colors) +
+
+  # Define axis labels
+  labs(
+    x = NULL,
+    y = "Test mean squared error"
+  ) +
+
+  # Apply a publication-style theme
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none"
+  )
+```
+
+Functional Fusion achieved the lowest mean test MSE (1.040), followed by Group LASSO (1.047) and LASSO (1.077). Although the distributions overlap substantially, all three methods were evaluated on the same datasets within each repetition. Paired differences therefore provide a more precise comparison of predictive performance.
+
+```{r}
+# Organize test MSE by repetition and method
+mse_mat <- with(sim_results,
+  tapply(Test_MSE, list(Rep, Method), mean)
+)
+
+# Calculate paired MSE differences within each repetition
+mse_diff <- cbind(
+  "Fusion - Group LASSO" = mse_mat[, "Fusion"] - mse_mat[, "Group_LASSO"],
+  "Fusion - LASSO" = mse_mat[, "Fusion"] - mse_mat[, "LASSO"],
+  "Group LASSO - LASSO" = mse_mat[, "Group_LASSO"] - mse_mat[, "LASSO"]
+)
+
+# Calculate mean paired differences and their MCSEs
+paired_summary <- data.frame(
+  Comparison = colnames(mse_diff),
+  MeanDiff = colMeans(mse_diff),
+  MCSE = apply(mse_diff, 2, sd) / sqrt(nrow(mse_diff))
+)
+
+# Format the results to four decimal places
+paired_display <- paired_summary
+paired_display$MeanDiff <- sprintf("%.4f", paired_summary$MeanDiff)
+paired_display$MCSE <- sprintf("%.4f", paired_summary$MCSE)
+
+# Display the results
+knitr::kable(
+  paired_display,
+  row.names = FALSE,
+  caption = "Paired differences in test MSE across 600 Monte Carlo repetitions."
+)
+```
+
+The paired comparisons confirm that Functional Fusion achieved the lowest average test MSE, followed by Group LASSO and LASSO. The mean differences were substantially larger than their corresponding MCSEs, indicating that the observed ranking is unlikely to be explained by Monte Carlo variability alone.
+
+However, the predictive advantage of Functional Fusion over Group LASSO was small in absolute terms.
+
+### Monte Carlo Summary
+
+The table summarizes average method performance across 600 Monte Carlo repetitions, together with Monte Carlo standard errors (MCSEs) to quantify the precision of the estimated averages.
+
+```{r}
+# Calculate Monte Carlo summary statistics for each method
+mc_summary <- do.call(
+  rbind,
+  lapply(split(sim_results, sim_results$Method), function(df) {
+
+    # Number of repetitions for this method
+    n_rep <- nrow(df)
+
+    # Compute mean performance measures
+    mean_selection <- mean(df$Exact_Selection)
+    mean_correct_fusion <- mean(df$Correct_Fusion)
+    mean_false_fusion <- mean(df$False_Fusion)
+    mean_mse <- mean(df$Test_MSE)
+
+    # Compute Monte Carlo standard errors
+    mcse_selection <- sd(df$Exact_Selection) / sqrt(n_rep)
+    mcse_correct_fusion <- sd(df$Correct_Fusion) / sqrt(n_rep)
+    mcse_false_fusion <- sd(df$False_Fusion) / sqrt(n_rep)
+    mcse_mse <- sd(df$Test_MSE) / sqrt(n_rep)
+
+    # Return one summary row
+    data.frame(
+      Method = unique(df$Method),
+      `Exact selection (%)` = 100 * mean_selection,
+      `MCSE: selection` = 100 * mcse_selection,
+      `Correct fusion (%)` = 100 * mean_correct_fusion,
+      `MCSE: correct fusion` = 100 * mcse_correct_fusion,
+      `False fusion (%)` = 100 * mean_false_fusion,
+      `MCSE: false fusion` = 100 * mcse_false_fusion,
+      `Mean test MSE` = mean_mse,
+      `MCSE: test MSE` = mcse_mse,
+      check.names = FALSE
+    )
+  })
+)
+
+# Set readable method labels and ordering
+mc_summary$Method <- factor(
+  mc_summary$Method,
+  levels = c("LASSO", "Group_LASSO", "Fusion"),
+  labels = c("LASSO", "Group LASSO", "Functional Fusion")
+)
+
+# Order rows
+mc_summary <- mc_summary[order(mc_summary$Method), ]
+
+# Combine each performance estimate with its MCSE
+summary_display <- data.frame(
+  Method = mc_summary$Method,
+
+  `Exact selection (%)` = sprintf(
+    "%.2f (%.2f)",
+    mc_summary$`Exact selection (%)`,
+    mc_summary$`MCSE: selection`
+  ),
+
+  `Correct fusion (%)` = sprintf(
+    "%.2f (%.2f)",
+    mc_summary$`Correct fusion (%)`,
+    mc_summary$`MCSE: correct fusion`
+  ),
+
+  `False fusion (%)` = sprintf(
+    "%.2f (%.2f)",
+    mc_summary$`False fusion (%)`,
+    mc_summary$`MCSE: false fusion`
+  ),
+
+  `Test MSE` = sprintf(
+    "%.3f (%.3f)",
+    mc_summary$`Mean test MSE`,
+    mc_summary$`MCSE: test MSE`
+  ),
+
+  check.names = FALSE
+)
+
+# Display the compact summary table
+knitr::kable(
+  summary_display,
+  row.names = FALSE,
+  align = c("l", "c", "c", "c", "c"),
+  caption = "Mean performance across 600 Monte Carlo repetitions. Monte Carlo standard errors are reported in parentheses."
+)
+```
+
+Group LASSO achieved the highest exact predictor selection rate, while Functional Fusion achieved the highest correct fusion rate and the lowest mean test MSE. None of the methods exhibited false fusion. Unlike Simulation 1, no single method demonstrated superior performance across all evaluation criteria, emphasizing the trade-off between predictor selection and category structure recovery.
+
+### Numerical Tolerance Sensitivity
+
+To assess whether structural recovery depends on the numerical tolerance used to identify zero coefficients and identical category functions, we recomputed exact selection, correct fusion and false fusion rates using tolerances of $10^{-8}$, $10^{-6}$ and $10^{-4}$. All calculations use the original estimated coefficients without refitting the models.
+
+```{r}
+# Extract the unrounded deviation coefficients
+coef_mat <- do.call(
+  rbind, sim_results$Deviation_Coefficients
+)
+
+# Define the alternative numerical tolerances
+tolerances <- c(1e-8, 1e-6, 1e-4)
+
+# Recalculate structural recovery at each tolerance
+sensitivity_summary <- do.call(
+  rbind,
+  lapply(tolerances, function(tol) {
+
+    # Identify selected predictors
+    sel <- t(apply(abs(coef_mat) > tol, 1,
+                   function(z) tapply(z, group_id, any)))
+
+    # Calculate exact selection rates
+    exact <- tapply(
+      sel[, 1] & !sel[, 2] & !sel[, 3],
+      sim_results$Method, mean
+    )
+
+    # Calculate pairwise functional distances for X1
+    d12 <- sqrt(rowSums(
+      (coef_mat[, 1:4] - coef_mat[, 5:8])^2
+    ))
+
+    d13 <- sqrt(rowSums(
+      (coef_mat[, 1:4] - coef_mat[, 9:12])^2
+    ))
+
+    d23 <- sqrt(rowSums(
+      (coef_mat[, 5:8] - coef_mat[, 9:12])^2
+    ))
+
+    # Calculate correct fusion rates
+    correct <- tapply(
+      d12 < tol, sim_results$Method, mean
+    )
+
+    # Calculate false fusion rates
+    false <- tapply(
+      rowMeans(cbind(d13 < tol, d23 < tol)),
+      sim_results$Method, mean
+    )
+
+    # Combine the results as percentages
+    data.frame(
+      Method = names(exact),
+      Tolerance = paste0("$10^{", log10(tol), "}$"),
+      `Exact selection (%)` = 100 * exact,
+      `Correct fusion (%)` = 100 * correct,
+      `False fusion (%)` = 100 * false,
+      check.names = FALSE
+    )
+  })
+)
+
+# Set readable method labels and ordering
+sensitivity_summary$Method <- factor(
+  sensitivity_summary$Method,
+  levels = c("LASSO", "Group_LASSO", "Fusion"),
+  labels = c("LASSO", "Group LASSO", "Functional Fusion")
+)
+
+# Group results by method
+sensitivity_summary <- sensitivity_summary[
+  order(sensitivity_summary$Method), ]
+
+# Display the sensitivity analysis table
+knitr::kable(
+  sensitivity_summary,
+  digits = 2,
+  row.names = FALSE,
+  caption = "Sensitivity of structural recovery to numerical tolerance."
+)
+```
+
+The relative ranking of the methods remained consistent across all three numerical tolerances. However, exact variable selection rates decreased substantially at the stricter tolerance of $10^{-8}$, particularly for Group LASSO and Functional Fusion. This sensitivity may reflect the numerical precision of the interior-point solver, particularly because excluding a predictor requires all its deviation coefficients to be simultaneously classified as zero.
+
+Category structure recovery was less sensitive to the numerical tolerance, and no false fusion occurred at any threshold.
+
+These findings support the robustness of the comparative conclusions, although the absolute rates of exact variable selection depend on the numerical tolerance used.
+
+## Discussion and Conclusions
+
+### Main Findings
+
+Unlike Simulation 1, no single method demonstrated the strongest performance across all evaluation criteria. Group LASSO achieved the highest exact predictor selection rate, while Functional Fusion achieved the highest correct fusion rate and the lowest mean test MSE.
+
+The stronger predictor selection performance of Group LASSO may reflect its direct penalization of entire predictors, whereas Functional Fusion achieves predictor exclusion indirectly by encouraging all deviation functions within a predictor to become identical.
+
+Although Functional Fusion outperformed the other methods in category structure recovery, it correctly fused categories with identical functions in only 32.8% of repetitions. This highlights the difficulty of recovering nonlinear category structures under the simulated conditions.
+
+### Limitations
+
+- **Generalizability:** Findings are specific to the simulated data-generating process, sample size, category probabilities and chosen nonlinear functions.
+
+- **Tuning objective:** Regularization parameters were selected to minimize prediction error rather than optimize structural recovery.
+
+- **Spline approximation:** The accuracy of the estimated functions may depend on the number and placement of knots.
+
+- **Numerical tolerance:** Absolute rates of exact predictor selection were sensitive to the numerical threshold, although the relative ranking of methods remained unchanged.
+
+- **Methodological differences:** Fusion was adaptive in Simulation 1 and non-adaptive in Simulation 2. Differences in performance between simulations cannot therefore be attributed exclusively to the introduction of nonlinear relationships.
+
+### Recommendation
+
+Under the simulated conditions, Group LASSO is preferred when predictor selection is the primary objective, while Functional Fusion is preferred when category structure recovery is of greater interest.
+
+Across both simulations, fusion achieved the highest correct fusion rates and the lowest mean test MSE, although predictive differences were small. The preferred method for predictor selection depended on the simulation setting, highlighting the importance of aligning regularization with the analytical objective.
+
+## References
+
+Fu, A., Narasimhan, B., & Boyd, S. (2020). CVXR: An R package for disciplined convex optimization. *Journal of Statistical Software, 94*(14), 1–34. <https://doi.org/10.18637/jss.v094.i14>
+
+Gertheiss, J., & Tutz, G. (2010). Sparse modeling of categorial explanatory variables. *The Annals of Applied Statistics, 4*(4), 2150–2180. <https://doi.org/10.1214/10-AOAS355>
+
+Tibshirani, R. (1996). Regression shrinkage and selection via the lasso. *Journal of the Royal Statistical Society: Series B (Methodological), 58*(1), 267–288. <https://doi.org/10.1111/j.2517-6161.1996.tb02080.x>
+
+Tutz, G., & Gertheiss, J. (2016). Regularized regression for categorical data. *Statistical Modelling, 16*(3), 161–200. <https://doi.org/10.1177/1471082X16642560>
+
+Yuan, M., & Lin, Y. (2006). Model selection and estimation in regression with grouped variables. *Journal of the Royal Statistical Society: Series B (Statistical Methodology), 68*(1), 49–67. <https://doi.org/10.1111/j.1467-9868.2005.00532.x>
+
+### AI Acknowledgment
+
+ChatGPT (OpenAI) and Claude (Anthropic) were used to assist with conceptual understanding, code development, debugging and refinement of the report. All methodological decisions, results and interpretations were critically reviewed and understood by the author, who takes full responsibility for the final work.
